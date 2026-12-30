@@ -1,33 +1,12 @@
-"""Trans-VFL feature-selection primitives."""
+"""Trans-VFL for binary and right-censored outcomes."""
 
-from .core import (
-    LambdaTuningResult,
-    LocalTransVFLModel,
-    ServerFusionModel,
-    Stage1Result,
-    Stage3Result,
-    collaborative_pretrain,
-    communication_cost,
-    feature_selection_metrics,
-    group_lasso_penalty,
-    local_feature_selection,
-    reconstruction_error,
-    select_embedding_components,
-    tune_lambda_grid,
-)
+from .core import TransVFLFit, fit_trans_vfl, select_embedding_components
+from .pretrain import Stage1Fit, embed, pretrain
+from .pruning import PruningResult, prune_sites
+from .screening import ScreeningResult, screen_embeddings
 
 __all__ = [
-    "LambdaTuningResult",
-    "LocalTransVFLModel",
-    "ServerFusionModel",
-    "Stage1Result",
-    "Stage3Result",
-    "collaborative_pretrain",
-    "communication_cost",
-    "feature_selection_metrics",
-    "group_lasso_penalty",
-    "local_feature_selection",
-    "reconstruction_error",
-    "select_embedding_components",
-    "tune_lambda_grid",
+    "TransVFLFit", "fit_trans_vfl", "Stage1Fit", "embed", "pretrain",
+    "ScreeningResult", "screen_embeddings", "select_embedding_components",
+    "PruningResult", "prune_sites",
 ]
