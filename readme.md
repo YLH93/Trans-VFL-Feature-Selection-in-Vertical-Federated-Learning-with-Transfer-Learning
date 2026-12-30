@@ -8,6 +8,9 @@ studies freeze the screened Stage 2 server before local selection.
 The simulation runs all sites in one process and models the communication
 protocol without a network.
 
+[Stage 3 simulation results](studies/stage-3/) include the methods, paired
+comparisons, sensitivity analysis and downloadable synthetic checkpoints.
+
 ## Run the studies
 
 Use Python 3.10 or newer. Install a PyTorch build appropriate for your
