@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -22,6 +23,10 @@ class PretrainTests(unittest.TestCase):
         self.assertEqual(fit.weights.shape, (3, 8))
         np.testing.assert_array_equal(fit.weights, repeated.weights)
         self.assertEqual(fit.bias, repeated.bias)
+        self.assertEqual(fit.row_activity.shape, (3, 5))
+        self.assertEqual(fit.row_activity.device, self.x.device)
+        self.assertFalse(fit.row_activity.requires_grad)
+        torch.testing.assert_close(fit.row_activity, repeated.row_activity, rtol=0, atol=0)
         self.assertEqual(
             [tuple(t.shape) for t in fit.sites],
             [(3, 5, 32), (3, 1, 32), (3, 32, 16), (3, 1, 16), (3, 16, 8), (3, 1, 8)],
@@ -32,6 +37,27 @@ class PretrainTests(unittest.TestCase):
         e = embed(self.x, fit.sites)
         self.assertEqual(e.shape, (3, 273, 8))
         torch.testing.assert_close(e[[0, 2]], embed(changed, fit.sites)[[0, 2]])
+
+    def test_row_activity_from_unadjusted_gradient_second_moments(self):
+        # Independently accumulate the row sums from each gradient, including
+        # the smaller last batch, without reading the optimizer state.
+        expected = torch.zeros(3, 5)
+
+        class TrackingAdam(torch.optim.Adam):
+            def step(self, closure=None):
+                group = self.param_groups[0]
+                beta2 = group["betas"][1]
+                grad = group["params"][0].grad
+                expected.mul_(beta2).add_(grad.square().sum(dim=2), alpha=1 - beta2)
+                return super().step(closure)
+
+        x = self.x.clone()
+        x[0, :, 2] = 0  # One completely inactive row at one site.
+        with patch("torch.optim.Adam", TrackingAdam):
+            fit = pretrain(x, self.y, epochs=2)
+        self.assertEqual(fit.row_activity[0, 2].item(), 0.0)
+        self.assertGreater(fit.row_activity[1, 2].item(), 0.0)
+        torch.testing.assert_close(fit.row_activity, expected.sqrt(), rtol=1e-6, atol=0)
 
     def test_cox_loss_with_censoring_and_tied_times(self):
         times = torch.tensor([3.0, 1.0, 3.0, 2.0, 5.0])
@@ -52,6 +78,7 @@ class PretrainTests(unittest.TestCase):
         times = np.arange(1, 274, dtype=float)
         fit = pretrain(self.x, self.y, times, epochs=2)
         self.assertEqual(fit.bias, 0.0)
+        self.assertTrue(torch.isfinite(fit.row_activity).all())
         self.assertTrue(np.isfinite(fit.weights).all())
         with self.assertRaises(ValueError):
             pretrain(self.x, np.zeros_like(self.y), times, epochs=2)
@@ -66,3 +93,4 @@ class PretrainTests(unittest.TestCase):
             torch.testing.assert_close(left, right)
         np.testing.assert_allclose(graph.weights, eager.weights, atol=1e-6)
         self.assertAlmostEqual(graph.bias, eager.bias, places=6)
+        torch.testing.assert_close(graph.row_activity, eager.row_activity, rtol=1e-6, atol=0)

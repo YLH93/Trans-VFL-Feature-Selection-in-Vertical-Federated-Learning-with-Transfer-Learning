@@ -5,7 +5,12 @@ import unittest
 import numpy as np
 import torch
 
-from trans_vfl.pruning import _forward, _gradient, prune_sites
+from trans_vfl.pruning import _forward, _gradient, prune_sites as _prune
+
+
+def prune_sites(*args, **kwargs):
+    # Regression checks of the original additive reference on the shared solver.
+    return _prune(*args, **kwargs, rule="additive")
 
 
 def _map(x, w, fixed):
