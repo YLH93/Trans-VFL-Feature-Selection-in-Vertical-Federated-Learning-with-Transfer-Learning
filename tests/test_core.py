@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from trans_vfl.core import (
+from trans_vfl.legacy import (
     LocalTransVFLModel,
     feature_selection_metrics,
     local_feature_selection,
@@ -13,7 +13,7 @@ from trans_vfl.core import (
 )
 
 
-class CoreTests(unittest.TestCase):
+class LegacyTests(unittest.TestCase):
     def test_proximal_group_lasso_rows_shrinks_by_row(self) -> None:
         weights = np.array([[3.0, 4.0], [0.2, 0.0], [0.0, 0.0]])
         shrunk = proximal_group_lasso_rows(weights, step_size=1.0)
