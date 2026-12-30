@@ -17,6 +17,8 @@ class PruningResult:
     selected: np.ndarray
     penalties: np.ndarray
     failures: int
+    relative_error: np.ndarray | None = None
+    additive: PruningResult | None = None
 
 
 def _penalty(w):
@@ -90,45 +92,161 @@ def _fit(x, sites, target, mask, penalty, max_steps):
     return w, failures
 
 
-@torch.no_grad()
-def prune_sites(x, validation, sites, mask, *, grid=DEFAULT_GRID, max_steps=100,
-                tolerance=1e-6, sparsity_weight=0.01):
-    """Tune one local penalty per site on held-out features without labels.
+RANKING_ROWS = 1024
 
-    x and validation are (sites, subjects, features). The server supplies only
-    its boolean screen. No learned fusion parameters participate in this step.
+
+def default_budget(survival: bool) -> float:
+    """Development settings for binary EHR and right-censored pathways."""
+    return 0.30 if survival else 0.05
+
+
+def _rank_rows(x, sites, keep, row_activity):
+    """Rank by fitting-set ablation RMS times local Stage 1 gradient activity."""
+    w, *fixed = sites
+    activity = torch.as_tensor(row_activity, device=x.device)
+    if activity.shape != w.shape[:2] or not torch.isfinite(activity).all() or (activity < 0).any():
+        raise ValueError("row_activity must be finite and nonnegative with shape (sites, features)")
+    sample = x[:, :RANKING_ROWS]
+    target = embed(sample, sites)
+    scores = []
+    for j in range(w.shape[1]):
+        removed = w.clone()
+        removed[:, j] = 0
+        residual = (embed(sample, (removed, *fixed)) - target) * keep
+        scores.append((2 * _loss(residual)).sqrt() * activity[:, j])
+    importance = torch.stack(scores, dim=1)
+    # Stable sorting breaks exact ties by input position, never by support truth.
+    return importance.argsort(dim=1, descending=True, stable=True).argsort(dim=1)
+
+
+@dataclass(frozen=True)
+class PruningPath:
+    """Local fits and validation statistics shared across error budgets."""
+
+    fixed: tuple[torch.Tensor, ...]
+    weights: torch.Tensor        # (sites, penalties, rows, units), already thresholded
+    rank: torch.Tensor           # zero-based feature ranks per site
+    grid: torch.Tensor           # descending, so ties favor larger penalties
+    losses: torch.Tensor         # (sites, penalties, prefixes)
+    counts: torch.Tensor
+    variation: torch.Tensor
+    teacher: torch.Tensor
+    additive: PruningResult
+
+    def select(self, error_budget: float) -> PruningResult:
+        """Minimize count, then validation loss, then prefer larger lambda."""
+        if not np.isfinite(error_budget) or not 0 <= error_budget <= 1:
+            raise ValueError("error_budget must be in [0, 1]")
+        m, _, prefixes = self.losses.shape
+        losses = self.losses.reshape(m, -1)
+        counts = self.counts.reshape(m, -1)
+        allowed = losses <= error_budget * self.variation[:, None]
+        best_count = counts.masked_fill(~allowed, prefixes).amin(dim=1)
+        eligible = allowed & (counts == best_count[:, None])
+        winner = losses.masked_fill(~eligible, torch.inf).argmin(dim=1)
+        which_fit = winner // prefixes
+        which_prefix = winner % prefixes
+        rows = torch.arange(m, device=winner.device)
+        w = self.weights[rows, which_fit]
+        w = w * (self.rank < which_prefix[:, None])[:, :, None]
+        # No qualifying sparse candidate (or a dense tie) uses the unmodified
+        # Stage 1 teacher, which has zero reconstruction error. Empty screens
+        # already have a zero teacher matrix and must contribute no rows.
+        teacher_count = (self.teacher != 0).any(dim=2).sum(dim=1)
+        fallback = best_count >= teacher_count
+        w = torch.where(fallback[:, None, None], self.teacher, w)
+        penalties = self.grid[which_fit].masked_fill(fallback, 0)
+        error = losses[rows, winner].masked_fill(fallback, 0)
+        # A constant teacher admits exact reconstructions only, including itself.
+        relative = torch.where(self.variation > 0, error / self.variation, 0.)
+        return PruningResult(
+            (w, *self.fixed), (w != 0).any(dim=2).cpu().numpy(),
+            penalties.cpu().numpy(), self.additive.failures, relative.cpu().numpy(), self.additive,
+        )
+
+
+@torch.no_grad()
+def fit_pruning_path(x, validation, sites, mask, row_activity, *, grid=DEFAULT_GRID,
+                     max_steps=100, tolerance=1e-6, sparsity_weight=0.01):
+    """Fit Eq. (7) once per penalty and evaluate all nested row masks.
+
+    Only local features, local Stage 1 state and the binary screen are used.
+    Every score uses the same held-out rows. Passing row_activity=None
+    computes just the original additive rule for backwards comparisons.
     """
-    if max_steps < 1 or tolerance < 0 or sparsity_weight < 0:
+    if max_steps < 1 or not np.isfinite([tolerance, sparsity_weight]).all() or min(tolerance, sparsity_weight) < 0:
         raise ValueError("invalid step budget, row tolerance or sparsity weight")
-    penalties = sorted(set(grid))
+    penalties = sorted(set(grid), reverse=True)
     if not penalties or not all(np.isfinite(p) and p > 0 for p in penalties):
         raise ValueError("local penalties must be positive and finite")
     w, *fixed = sites
     keep = torch.tensor(mask, device=x.device, dtype=torch.bool)[:, None, :]
     if keep.shape != (x.shape[0], 1, sites[-1].shape[2]):
         raise ValueError("one mask entry per site and embedding coordinate is required")
+    if x.shape[1] == 0 or validation.shape[1] == 0:
+        raise ValueError("fitting and validation rows are required")
     empty = ~keep.any(dim=(1, 2))
-    best = torch.zeros_like(w)
-    optimum = torch.full((len(w),), torch.inf, dtype=torch.float64, device=x.device)
-    chosen = torch.zeros_like(optimum)
+    teacher = embed(x, sites)
+    reference = embed(validation, sites)
+    variation = _loss((reference - teacher.mean(dim=1, keepdim=True)) * keep)
+    gamma = sparsity_weight * _loss(reference * keep)
+    rank = None if row_activity is None else _rank_rows(x, sites, keep, row_activity)
     failures = 0
-    if not empty.all().item():
-        teacher = embed(x, sites)
-        reference = embed(validation, sites)
-        gamma = sparsity_weight * _loss(reference * keep)
-        for penalty in penalties:
+    fits, losses, counts = [], [], []
+    all_empty = bool(empty.all())
+    for penalty in penalties:
+        if all_empty:
+            candidate = torch.zeros_like(w)
+        else:
             candidate, failed = _fit(x, sites, teacher, keep, penalty, max_steps)
             failures += failed
-            retained = (torch.linalg.vector_norm(candidate, dim=2) > tolerance) & ~empty[:, None]
-            candidate = candidate * retained[:, :, None]
-            residual = (embed(validation, (candidate, *fixed)) - reference) * keep
-            score = _loss(residual) + gamma * retained.double().mean(dim=1)
-            # Ascending grid and <= give the larger penalty in an exact tie.
-            improved = (score <= optimum) & ~empty
-            best = torch.where(improved[:, None, None], candidate, best)
-            optimum = torch.where(improved, score, optimum)
-            chosen = torch.where(improved, penalty, chosen)
-        if not (torch.isfinite(optimum) | empty).all().item():
-            raise FloatingPointError("non-finite Stage 3 validation loss")
-    selected = (best != 0).any(dim=2).cpu().numpy()
-    return PruningResult((best, *fixed), selected, chosen.cpu().numpy(), failures)
+        retained = (torch.linalg.vector_norm(candidate, dim=2) > tolerance) & ~empty[:, None]
+        candidate = candidate * retained[:, :, None]
+        fits.append(candidate)
+        if rank is None:
+            # Evaluate only the unmasked candidate when replaying the old rule.
+            support = retained[:, None, :]
+        else:
+            widths = torch.arange(w.shape[1] + 1, device=x.device)
+            support = (rank[:, None, :] < widths[None, :, None]) & retained[:, None, :]
+        counts.append(support.sum(dim=2))
+        trial_losses = []
+        for subset in support.unbind(dim=1):
+            trial = candidate * subset[:, :, None]
+            residual = (embed(validation, (trial, *fixed)) - reference) * keep
+            trial_losses.append(_loss(residual))
+        losses.append(torch.stack(trial_losses, dim=1))
+
+    fits = torch.stack(fits, dim=1)
+    losses = torch.stack(losses, dim=1)
+    counts = torch.stack(counts, dim=1)
+    if not torch.isfinite(losses).all() or not torch.isfinite(variation).all():
+        raise FloatingPointError("non-finite Stage 3 validation statistics")
+    grid_tensor = torch.tensor(penalties, dtype=torch.float64, device=x.device)
+    # Reproduce the v1 validation rule on the *same* fits before extra masking.
+    score = losses[:, :, -1] + gamma[:, None] * (counts[:, :, -1].double() / w.shape[1])
+    index = score.argmin(dim=1)
+    additive_w = fits[torch.arange(len(w), device=x.device), index]
+    additive = PruningResult(
+        (additive_w, *fixed), (additive_w != 0).any(dim=2).cpu().numpy(),
+        grid_tensor[index].masked_fill(empty, 0).cpu().numpy(), failures,
+    )
+    if rank is None:
+        return additive
+    return PruningPath(tuple(fixed), fits, rank, grid_tensor, losses, counts, variation,
+                       w.masked_fill(empty[:, None, None], 0), additive)
+
+
+def prune_sites(x, validation, sites, mask, *, row_activity=None, error_budget=0.05,
+                grid=DEFAULT_GRID, max_steps=100, tolerance=1e-6, sparsity_weight=0.01,
+                rule="constrained"):
+    """Choose a local support under a relative validation error budget."""
+    if rule not in ("additive", "constrained"):
+        raise ValueError("unknown Stage 3 rule")
+    if rule == "constrained" and row_activity is None:
+        raise ValueError("constrained pruning requires Stage1Fit.row_activity")
+    path = fit_pruning_path(
+        x, validation, sites, mask, row_activity if rule == "constrained" else None,
+        grid=grid, max_steps=max_steps, tolerance=tolerance, sparsity_weight=sparsity_weight,
+    )
+    return path if rule == "additive" else path.select(error_budget)

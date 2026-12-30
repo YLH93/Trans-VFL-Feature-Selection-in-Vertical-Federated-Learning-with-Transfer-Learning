@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from .pretrain import Stage1Fit, embed, pretrain
-from .pruning import PruningResult, prune_sites
+from .pruning import PruningResult, default_budget, prune_sites
 from .screening import ScreeningResult, screen_embeddings
 
 
@@ -35,7 +35,7 @@ class TransVFLFit:
 
 def fit_trans_vfl(x: torch.Tensor, y: np.ndarray, validation_x: torch.Tensor, *,
                   times: np.ndarray | None = None, stage1_seed: int = 0,
-                  stage2_seed: int = 0) -> TransVFLFit:
+                  stage2_seed: int = 0, error_budget: float | None = None) -> TransVFLFit:
     """Fit on standardized features of shape (sites, subjects, features).
 
     Provide fitting-set labels for classification or event indicators and
@@ -46,6 +46,10 @@ def fit_trans_vfl(x: torch.Tensor, y: np.ndarray, validation_x: torch.Tensor, *,
             or validation_x.shape[::2] != x.shape[::2]
             or validation_x.device != x.device or validation_x.dtype != x.dtype):
         raise ValueError("validation sites, features, dtype and device must match fitting data")
+    if error_budget is None:
+        error_budget = default_budget(times is not None)
+    if not np.isfinite(error_budget) or not 0 <= error_budget <= 1:
+        raise ValueError("error_budget must be in [0, 1]")
     start = perf_counter()
     dense = pretrain(x, y, times, seed=stage1_seed)
     after_dense = perf_counter()
@@ -54,7 +58,8 @@ def fit_trans_vfl(x: torch.Tensor, y: np.ndarray, validation_x: torch.Tensor, *,
         times=times, seed=stage2_seed,
     )
     after_screen = perf_counter()
-    pruned = prune_sites(x, validation_x, dense.sites, screen.mask)
+    pruned = prune_sites(x, validation_x, dense.sites, screen.mask,
+                         row_activity=dense.row_activity, error_budget=error_budget)
     after_prune = perf_counter()
     elapsed = (after_dense - start, after_screen - start, after_prune - start)
     return TransVFLFit(dense, screen, pruned, elapsed)

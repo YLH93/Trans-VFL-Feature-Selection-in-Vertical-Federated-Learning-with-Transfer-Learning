@@ -20,6 +20,7 @@ class Stage1Fit:
     sites: Sites
     weights: np.ndarray
     bias: float
+    row_activity: torch.Tensor
 
 
 def embed(x: torch.Tensor, sites: Sites) -> torch.Tensor:
@@ -136,4 +137,6 @@ def pretrain(
         sites=tuple(t.detach() for t in sites),
         weights=server.detach().squeeze(-1).cpu().numpy().copy(),
         bias=intercept.detach().item(),
+        # Retain each site's uncorrected Adam second moments locally for pruning.
+        row_activity=optimizer.state[sites[0]]["exp_avg_sq"].sum(dim=2).sqrt().detach(),
     )
