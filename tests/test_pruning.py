@@ -5,12 +5,7 @@ import unittest
 import numpy as np
 import torch
 
-from trans_vfl.pruning import _forward, _gradient, prune_sites as _prune
-
-
-def prune_sites(*args, **kwargs):
-    # Regression checks of the original additive reference on the shared solver.
-    return _prune(*args, **kwargs, rule="additive")
+from trans_vfl.pruning import _forward, _gradient, prune_sites
 
 
 def _map(x, w, fixed):
@@ -158,6 +153,16 @@ class PruningTests(unittest.TestCase):
         self.assertEqual(tie.penalties[0], 0.125)
         np.testing.assert_array_equal(tie.selected, [[True, False]])
         np.testing.assert_array_equal(tie.sites[0].flatten().numpy(), [0.875, 0.])
+
+    def test_rejects_invalid_additive_inputs(self):
+        args = self.x, self.valid, self.sites, self.mask
+        for key in ("sparsity_weight", "tolerance"):
+            for value in (-1., np.inf, np.nan):
+                with self.assertRaises(ValueError):
+                    prune_sites(*args, **{key: value})
+        for x, val in ((self.x[:, :0], self.valid), (self.x, self.valid[:, :0])):
+            with self.assertRaises(ValueError):
+                prune_sites(x, val, self.sites, self.mask)
 
     def test_validation_sparsity_cost_uses_reference_energy_and_support_fraction(self):
         x = torch.tensor([[[1., 0.]]], dtype=torch.float64)
