@@ -1,4 +1,4 @@
-"""Check the revised validation criterion without evaluating test outcomes."""
+"""Inspect Stage 3 validation choices in a single replicate without test labels."""
 
 from __future__ import annotations
 
@@ -14,67 +14,82 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from trans_vfl.designs import make_design
 from trans_vfl.pretrain import embed, pretrain
-from trans_vfl.pruning import COX_CUTOFF, default_budget, fit_pruning_path
-from trans_vfl.simulations import STUDY_SEEDS
-from trans_vfl.screening import screen_embeddings
+from trans_vfl.pruning import ROW_CUTOFF, SPARSITY_WEIGHT, prune_sites
+from trans_vfl.screening import DEFAULT_GRID, screen_embeddings
 
 
-def check_budgets(kind, seed, index, device):
-    """Compare local decisions on one fitted path without test data or truth."""
-    seeds = np.random.SeedSequence([seed, index]).generate_state(3).tolist()
-    design = make_design(kind, 100_000 if kind == "ehr" else 200, seeds[0])
-    train = design.train
-    x = torch.as_tensor(train.x, device=device)
-    validation = torch.as_tensor(design.validation.x, device=device)
-    dense = pretrain(x, train.y, train.times, seed=seeds[1])
-    screen = screen_embeddings(embed(x, dense.sites), train.y, dense.weights, dense.bias,
-                               times=train.times, seed=seeds[2])
-    path = fit_pruning_path(x, validation, dense.sites, screen.mask, dense.row_activity)
-    primary = default_budget(kind == "genomic")
-    def describe(fit):
-        return {
-            "rows_selected": int(fit.selected.sum()),
-            "rows_by_site": fit.selected.sum(1).tolist(),
-            "local_penalties": fit.penalties.tolist(),
-            "relative_errors": [float(e) if np.isfinite(e) else None for e in fit.relative_error],
-        }
+@torch.no_grad()
+def validate_grid(x, validation, sites, mask):
+    """Fit each penalty once. Apply the Section 4 sensitivity settings separately."""
+    keep = torch.tensor(mask, device=x.device)[:, None, :]
+    reference = embed(validation, sites) * keep
+    reference_energy = 0.5 * reference.square().sum((1, 2), dtype=torch.float64) / validation.shape[1]
+    settings = [(SPARSITY_WEIGHT, ROW_CUTOFF), (0., ROW_CUTOFF), (0.1, ROW_CUTOFF),
+                (SPARSITY_WEIGHT, 1e-7), (SPARSITY_WEIGHT, 1e-5)]
+    candidates = []
+    for penalty in DEFAULT_GRID:
+        # A one-element grid returns that fit. Zero threshold keeps every
+        # nonzero row until the individual sensitivity cutoffs are applied.
+        fit = prune_sites(x, validation, sites, mask, grid=[penalty], tolerance=0.)
+        if fit.failures:
+            raise RuntimeError("line search failed in a diagnostic fit")
+        w, *fixed = fit.sites
+        norms = torch.linalg.vector_norm(w, dim=2)
+        values = {}
+        for cutoff in sorted({s[1] for s in settings}):
+            retained = norms > cutoff
+            candidate = (w * retained[:, :, None], *fixed)
+            residual = embed(validation, candidate) * keep - reference
+            loss = 0.5 * residual.square().sum((1, 2), dtype=torch.float64) / validation.shape[1]
+            values[cutoff] = (loss.cpu().numpy(), retained.sum(1).cpu().numpy())
+        candidates.append(values)
 
-    report = {
-        "kind": kind, "index": index, "seed": seed, "device": device,
-        "server_penalty": screen.penalty,
-        "components_per_site": screen.mask.sum(axis=1).tolist(),
-        "additive_rows_by_site": path.additive.selected.sum(axis=1).tolist(),
-        "pruning_failures": path.additive.failures,
-    }
-    if kind == "genomic":
-        report.update(
-            primary_cox_cutoff=COX_CUTOFF,
-            previous={"error_budget": primary, **describe(path.select(primary))},
-            settings=[
-                {"cox_cutoff": cutoff, **describe(path.select_cox(
-                    validation, screen.mask, dense.cox_activity, cutoff
-                ))}
-                for cutoff in (1.25, COX_CUTOFF, 1.96)
+    energy = reference_energy.cpu().numpy()
+    output = []
+    for multiplier, cutoff in settings:
+        losses = np.stack([c[cutoff][0] for c in candidates])
+        rows = np.stack([c[cutoff][1] for c in candidates])
+        scores = losses + multiplier * energy * (rows / x.shape[2])
+        # Reverse the grid to prefer the largest minimizer, site by site.
+        winners = len(DEFAULT_GRID) - 1 - scores[::-1].argmin(axis=0)
+        nonempty = mask.any(axis=1)
+        output.append({
+            "weight_multiplier": multiplier, "row_cutoff": cutoff,
+            "rows_selected": int(rows[winners, np.arange(len(winners))].sum()),
+            "empty_sites": int((~nonempty).sum()),
+            "local_penalties": np.where(nonempty, np.asarray(DEFAULT_GRID)[winners], 0.).tolist(),
+            "rows_by_site": rows[winners, np.arange(len(winners))].tolist(),
+            "candidates": [
+                {"penalty": penalty, "rows_if_used_everywhere": int(rows[i].sum()),
+                 "mean_validation_loss": float(losses[i].mean()),
+                 "mean_penalized_score": float(scores[i].mean()),
+                 "sites_choosing": int(((winners == i) & nonempty).sum())}
+                for i, penalty in enumerate(DEFAULT_GRID)
             ],
-        )
-        return report
-    settings = []
-    for budget in sorted({0., primary / 2, primary, 1.5 * primary}):
-        settings.append({"error_budget": budget, **describe(path.select(budget))})
-    return dict(report, primary_budget=primary, settings=settings)
+        })
+    return output
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", choices=["ehr", "genomic"])
     parser.add_argument("--index", type=int, default=0, help="zero-based replicate index")
-    parser.add_argument("--seed", type=int)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", choices=["cpu", "cuda"])
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     device = args.device or ("cuda" if args.kind == "ehr" and torch.cuda.is_available() else "cpu")
-    seed = STUDY_SEEDS[args.kind] if args.seed is None else args.seed
-    report = check_budgets(args.kind, seed, args.index, device)
+    seeds = np.random.SeedSequence([args.seed, args.index]).generate_state(3).tolist()
+    design = make_design(args.kind, 100_000 if args.kind == "ehr" else 200, seeds[0])
+    train = design.train
+    x = torch.as_tensor(train.x, device=device)
+    validation = torch.as_tensor(design.validation.x, device=device)
+    dense = pretrain(x, train.y, train.times, seed=seeds[1])
+    screen = screen_embeddings(embed(x, dense.sites), train.y, dense.weights, dense.bias,
+                               times=train.times, seed=seeds[2])
+    results = validate_grid(x, validation, dense.sites, screen.mask)
+    report = {"kind": args.kind, "index": args.index, "seed": args.seed, "device": device,
+              "server_penalty": screen.penalty, "settings": results}
     content = json.dumps(report, allow_nan=False, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

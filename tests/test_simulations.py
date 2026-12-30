@@ -10,9 +10,10 @@ import numpy as np
 import torch
 
 from trans_vfl import fit_trans_vfl, screen_embeddings, select_embedding_components
+from scripts.check_pruning import validate_grid
 from trans_vfl.cli import main
-from trans_vfl.designs import make_design, prediction_metric
-from trans_vfl.simulations import _replace_checkpoint, _replicate, _support_metrics, run_study, summarize
+from trans_vfl.designs import make_design
+from trans_vfl.simulations import _replace_checkpoint, run_study, summarize
 
 
 class SimulationTests(unittest.TestCase):
@@ -47,52 +48,37 @@ class SimulationTests(unittest.TestCase):
         np.testing.assert_array_equal(fit.screen.weights[~fit.screen.mask], 0.0)
         self.assertFalse(fit.screen.weights.flags.writeable)
 
-        # The comparator must reuse the same fit and the same screened server.
-        old = independent_score(fit.pruned.additive.sites, fit.screen.weights, fit.screen.bias)
-        with patch("trans_vfl.simulations.make_design", return_value=design), \
-                patch("trans_vfl.simulations.fit_trans_vfl", return_value=fit) as trainer:
-            record = _replicate("genomic", 200, 100, 0, "cpu", 0.3)
-        trainer.assert_called_once()
-        self.assertEqual(trainer.call_args.kwargs["error_budget"], 0.3)
-        metric = record["metrics"]
-        previous = independent_score(fit.pruned.previous.sites, fit.screen.weights, fit.screen.bias)
-        self.assertAlmostEqual(metric["f3_previous"], prediction_metric(previous, design.test.y, design.test.times))
-        self.assertAlmostEqual(metric["f3_minus_previous"], metric["f3"] - metric["f3_previous"])
-        self.assertAlmostEqual(metric["fdp_minus_previous"], metric["fdp"] - metric["previous_fdp"])
-        self.assertLessEqual(max(record["previous_relative_errors"]), .30)
-        for prefix in ("", "previous_"):
-            indices = record[prefix + "selected_indices"]
-            self.assertEqual(list(map(len, indices)), record[prefix + "rows_selected"])
-            self.assertEqual(sum(map(len, indices)), metric[prefix + "selected"])
-        scores = fit.dense.cox_activity.numpy()
-        self.assertFalse(np.any(fit.pruned.selected & (scores < 1.65)))
-        expected = prediction_metric(old, design.test.y, design.test.times)
-        self.assertAlmostEqual(metric["f3_additive"], expected)
-        self.assertAlmostEqual(metric["f3_minus_additive"], metric["f3"] - expected)
+    def test_both_outcomes_use_the_section_four_additive_choice(self):
+        for kind in ("ehr", "genomic"):
+            with self.subTest(kind=kind):
+                d = make_design(kind, 200, 11)
+                train = d.train
+                x, validation = torch.from_numpy(train.x), torch.from_numpy(d.validation.x)
+                fit = fit_trans_vfl(x, train.y, validation, times=train.times)
+                # Re-score the unthresholded fits independently in the diagnostic.
+                reports = validate_grid(x, validation, fit.dense.sites, fit.screen.mask)
+                self.assertEqual([(v["weight_multiplier"], v["row_cutoff"]) for v in reports],
+                                 [(.01, 1e-6), (0., 1e-6), (.1, 1e-6), (.01, 1e-7), (.01, 1e-5)])
+                np.testing.assert_array_equal(fit.pruned.penalties, reports[0]["local_penalties"])
+                np.testing.assert_array_equal(fit.pruned.selected.sum(1), reports[0]["rows_by_site"])
+                for before, after in zip(fit.dense.sites[1:], fit.pruned.sites[1:]):
+                    self.assertIs(before, after)
 
-    def test_matched_random_baseline_conditions_on_counts_at_each_site(self):
-        truth = np.array([[1, 1, 1, 0], [0, 0, 0, 1]], dtype=bool)
-        selected = np.array([[1, 1, 0, 1], [0, 0, 0, 1]], dtype=bool)
-        stats = _support_metrics(selected, truth)
-        self.assertEqual(stats["tp"], 3)
-        # Site counts (3, 1) yield an expectation of 2.5, vs 2 if pooled.
-        self.assertEqual(stats["expected_tp"], 2.5)
-        self.assertEqual(stats["excess_tp"], 0.5)
-        self.assertEqual(stats["youden_j"], 0.5)
-        for value in (False, True):
-            stats = _support_metrics(np.full_like(selected, value), truth)
-            self.assertEqual(stats["excess_tp"], 0)
-            self.assertEqual(stats["youden_j"], 0)
-            self.assertEqual(stats["fully_kept_site_fraction"], float(value))
-            self.assertEqual(stats["fully_pruned_site_fraction"], float(not value))
+    def test_default_cli_uses_100_draws_and_no_tuning_experiment(self):
+        for kind in ("ehr", "genomic"):
+            with self.subTest(kind=kind), patch("sys.argv", ["runner"]), \
+                    patch("trans_vfl.simulations.run_study") as run, patch("builtins.print"):
+                run.return_value = {"summary": {}, "replicates": []}
+                main(kind)
+                run.assert_called_once_with(kind, replications=100, seed=0, n_patients=None,
+                                            device="auto", checkpoint=None, progress=True)
 
     def test_ehr_size_payload_seeds_and_recovery(self):
         study = run_study("ehr", n_patients=250, replications=1, device="cpu")
         cfg = study["config"]
-        self.assertEqual(cfg["protocol"], "trans-vfl-2")
-        self.assertEqual(cfg["seed"], 202701)
-        self.assertEqual(cfg["error_budget"], 0.05)
-        self.assertEqual(cfg["ranking_rows"], 1024)
+        self.assertEqual(cfg["protocol"], "trans-vfl-manuscript-1")
+        self.assertEqual(cfg["stage3_rule"], "additive")
+        self.assertEqual(cfg["sparsity_weight"], 0.01)
         self.assertEqual(cfg["cutoff"], 1e-6)
         self.assertEqual(cfg["n_screen"], 120)
         self.assertEqual(cfg["n_fit"], 150)
@@ -107,22 +93,6 @@ class SimulationTests(unittest.TestCase):
         self.assertAlmostEqual(m["f3_minus_f2"], m["f3"] - m["f2"])
         self.assertAlmostEqual(m["rows_per_site"], 20 * m["tpr"] + 30 * (1 - m["tnr"]))
         self.assertIsNone(study["summary"]["f3"]["mcse"])
-        self.assertEqual(len(record["relative_errors"]), 20)
-        self.assertAlmostEqual(m["mean_relative_error"], np.mean(record["relative_errors"]))
-        self.assertEqual(m["max_relative_error"], max(record["relative_errors"]))
-        self.assertLessEqual(m["max_relative_error"], cfg["error_budget"] + 1e-7)
-        fallback = sum(p == 0 and k > 0 for p, k in zip(record["local_penalties"], record["components_per_site"]))
-        self.assertAlmostEqual(m["dense_fallback_rate"], fallback / 20)
-        for prefix in ("", "additive_"):
-            counts = np.asarray(record[prefix + "rows_selected"])
-            self.assertEqual(len(record[prefix + "local_penalties"]), 20)
-            self.assertEqual(m[prefix + "selected"], counts.sum())
-            self.assertAlmostEqual(m[prefix + "fully_kept_site_fraction"], np.mean(counts == 50))
-            self.assertAlmostEqual(m[prefix + "fully_pruned_site_fraction"], np.mean(counts == 0))
-            self.assertAlmostEqual(m[prefix + "expected_tp"], 0.4 * counts.sum())
-            self.assertAlmostEqual(m[prefix + "youden_j"], m[prefix + "tpr"] + m[prefix + "tnr"] - 1)
-        for key in ("selected", "tpr", "tnr", "fdp", "excess_tp", "youden_j"):
-            self.assertAlmostEqual(m[key + "_minus_additive"], m[key] - m["additive_" + key])
 
     @patch("trans_vfl.simulations.sleep")
     def test_atomic_checkpoint_waits_for_reader_and_reports_persistent_lock(self, pause):
@@ -139,14 +109,10 @@ class SimulationTests(unittest.TestCase):
     def test_checkpoint_resume_and_survival(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            opts = dict(replications=2, checkpoint=path, device="cpu", seed=22)
+            opts = dict(replications=2, checkpoint=path, device="cpu")
             result = run_study("genomic", **opts)
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(result, saved)
-            self.assertEqual(saved["config"]["protocol"], "trans-vfl-3")
-            self.assertEqual(saved["config"]["error_budget"], 0.3)
-            self.assertEqual(saved["config"]["cox_cutoff"], 1.65)
-            self.assertEqual(saved["config"]["error_budget_applies_to"], "previous")
             self.assertEqual(saved["config"]["metric"], "ipcw_concordance_tau5")
             self.assertEqual(saved["config"]["protocol_bytes"]["f3"], 1_574_410)
             self.assertEqual(saved["summary"]["censored"]["n"], 2)
@@ -157,47 +123,20 @@ class SimulationTests(unittest.TestCase):
             saved["replicates"].pop()
             path.write_text(json.dumps(saved), encoding="utf-8")
             resumed = run_study("genomic", **opts)
-            for key in ("f1", "f2", "f3", "f3_minus_f2", "fdp", "selected",
-                        "f3_additive", "f3_minus_additive", "additive_fdp", "excess_tp"):
+            for key in ("f1", "f2", "f3", "f3_minus_f2", "fdp", "selected"):
                 self.assertEqual(resumed["summary"][key], result["summary"][key])
             with self.assertRaisesRegex(ValueError, "configuration"):
-                run_study("genomic", **{**opts, "seed": 1})
-            with self.assertRaisesRegex(ValueError, "configuration"):
-                run_study("genomic", error_budget=0.2, **opts)
-            with self.assertRaisesRegex(ValueError, "configuration"):
-                run_study("genomic", cox_cutoff=1.25, **opts)
-            saved["config"]["protocol"] = "trans-vfl-2"
-            path.write_text(json.dumps(saved), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "configuration"):
-                run_study("genomic", **opts)
+                run_study("genomic", seed=1, **opts)
 
-    def test_cli_forwards_explicit_budget_and_uses_fresh_seed(self):
-        with patch("sys.argv", ["run_genomic_simulation.py", "--error-budget", "0.12"]), \
-                patch("trans_vfl.simulations.run_study") as run, patch("builtins.print"):
-            run.return_value = {"config": {"error_budget": 0.12}, "summary": {}, "replicates": []}
-            main("genomic")
-        self.assertEqual(run.call_args.kwargs["seed"], 202702)
-        self.assertEqual(run.call_args.kwargs["replications"], 500)
-        self.assertEqual(run.call_args.kwargs["cox_cutoff"], 1.65)
-        self.assertEqual(run.call_args.kwargs["error_budget"], 0.12)
-
-    def test_invalid_error_budgets_fail_before_training(self):
-        for budget in (-0.01, 1.01, np.nan, np.inf):
-            with self.assertRaisesRegex(ValueError, "error_budget"):
-                run_study("genomic", replications=1, device="cpu", error_budget=budget)
-
-    def test_cutoff_validation_and_isolation_from_previous_rule(self):
-        for kind, cutoff in (("ehr", 1.5), ("genomic", -1.), ("genomic", np.inf), ("genomic", np.nan)):
-            with self.assertRaisesRegex(ValueError, "cox_cutoff"):
-                run_study(kind, cox_cutoff=cutoff, seed=0, replications=1)
-        opts = dict(seed=0, replications=1, device="cpu")
-        before = run_study("genomic", **opts)["replicates"][0]
-        strict = run_study("genomic", cox_cutoff=1e6, **opts)["replicates"][0]
-        self.assertGreater(before["metrics"]["selected"], 0)
-        self.assertEqual(strict["metrics"]["selected"], 0)
-        self.assertEqual(strict["metrics"]["empty_selection"], 1)
-        for k in ("f1", "f2", "f3_previous", "f3_additive", "previous_fdp", "previous_selected"):
-            self.assertEqual(before["metrics"][k], strict["metrics"][k])
+    def test_experimental_checkpoints_cannot_resume_as_manuscript_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "checkpoint.json"
+            for kind, protocol in (("ehr", "trans-vfl-2"), ("genomic", "trans-vfl-3")):
+                archive = json.dumps({"config": {"protocol": protocol, "kind": kind}})
+                path.write_text(archive, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "configuration"):
+                    run_study(kind, checkpoint=path, device="cpu")
+                self.assertEqual(path.read_text(encoding="utf-8"), archive)
 
     def test_mcse_skips_undefined_concordance(self):
         s = summarize([{"metrics": {"f3": x}} for x in (0.25, None, 0.75)])["f3"]
