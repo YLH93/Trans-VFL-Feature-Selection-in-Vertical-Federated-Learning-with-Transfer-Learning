@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import platform
 from pathlib import Path
+from time import sleep
 
 import numpy as np
 import torch
@@ -132,6 +133,17 @@ def summarize(records):
     return summary
 
 
+def _replace_checkpoint(temp, path):
+    # On Windows a concurrent progress reader can briefly block atomic replace.
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8):
+        try:
+            temp.replace(path)
+            return
+        except PermissionError:
+            sleep(delay)
+    temp.replace(path)  # Propagate persistent failures without deleting either file.
+
+
 def run_study(kind, *, replications=None, n_patients=None, seed=None, device="auto",
               checkpoint=None, progress=False, error_budget=None, cox_cutoff=None):
     """Run or resume a seeded study with the design in evaluation.md."""
@@ -195,7 +207,7 @@ def run_study(kind, *, replications=None, n_patients=None, seed=None, device="au
             temp = path.with_suffix(path.suffix + ".partial")
             payload = {"config": config, "summary": summarize(records), "replicates": records}
             temp.write_text(json.dumps(payload, allow_nan=False, indent=2) + "\n", encoding="utf-8")
-            temp.replace(path)
+            _replace_checkpoint(temp, path)
         if progress:
             row = record["metrics"]
             print(f"{kind} {index + 1}/{replications}  f3={row['f3']}  "

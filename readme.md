@@ -1,11 +1,12 @@
 # Trans-VFL
 
-Version 0.3.0 proposes a revision to Stage 3 of the Trans-VFL simulations
-in Sections 4.1 and 4.2. Each site seeks the fewest features that reproduce
-its screened embeddings within a validation error budget. Both studies
-compare this rule with the manuscript's additive criterion using the same
-data, fitted models and test subjects. The simulation runs in one process
-with a site axis and models the communication protocol without a network.
+Version 0.4.0 revises local selection for right-censored genomic data in
+Section 4.2. It filters weak pathways using a site-local summary of the
+first Cox training gradient, then chooses the penalty on local validation
+features. The EHR study in Section 4.1 keeps the v0.3 rule and seed. Both
+studies freeze the screened Stage 2 server before local selection.
+The simulation runs all sites in one process and models the communication
+protocol without a network.
 
 ## Run the studies
 
@@ -18,10 +19,11 @@ From the repository root, run
 python -m pip install -r requirements.txt
 python -m unittest discover -v
 python scripts/run_ehr_simulation.py --seed 202701 --replications 100 --output runs/ehr_202701.json
-python scripts/run_genomic_simulation.py --seed 202701 --replications 100 --output runs/genomic_202701.json
+python scripts/run_genomic_simulation.py --seed 202702 --replications 500 --output runs/genomic_202702.json
 ```
 
-These commands use the fresh evaluation seed 202701 for 100 replicates per study.
+The EHR command reproduces 100 draws from v0.3. The genomic command uses 500
+fresh paired draws to improve the precision of concordance comparisons.
 The EHR runner uses CUDA if available. The small genomic study defaults to
 CPU. Pass `--device cpu` or `--device cuda` to choose explicitly. For the small
 CPU matrix products, the reference runs set `OPENBLAS_NUM_THREADS`,
@@ -34,9 +36,14 @@ python scripts/run_genomic_simulation.py --replications 1
 ```
 
 A smaller EHR sample changes the design. Use the full commands for reporting.
-Pass `--error-budget` with a value in [0, 1] to override the study's cap
-for a separate sensitivity analysis. Use a new output file for each setting. Version 0.3.0 cannot resume
-checkpoints from protocol `trans-vfl-1`.
+A completed EHR checkpoint resumes immediately. Use a new file to repeat
+the study and compare all fields except elapsed time with the old records.
+Use `--cox-cutoff` to vary the genomic score threshold. The two descriptive
+sensitivity settings are 1.25 and 1.96 on the same 500 draws. Keep the
+primary threshold at 1.65 for the planned comparison. The `--error-budget`
+option changes EHR selection or the **previous** genomic rule only.
+Use separate output files for different settings. Genomic checkpoints use
+`trans-vfl-3`. EHR checkpoints remain compatible with `trans-vfl-2`.
 
 With `--output`, the runner saves an atomic JSON checkpoint after each replicate.
 Rerun the same command to resume. The file records the environment,
@@ -55,7 +62,7 @@ Different PyTorch versions, devices and math libraries can yield different fits.
 | Learned features per site | 50 | 25 |
 | Active coordinates across sites | 400 of 1,000 | 25 of 250 |
 | Stage 2 aligned rows | 6,000 | 120 |
-| Stage 3 error budget | 0.05 | 0.30 |
+| Stage 3 criterion | 0.05 relative error budget | 1.65 gradient score cutoff |
 | Held-out metric | Accuracy at probability ≥ 0.5 | IPCW concordance through time 5 |
 
 [Data generation and evaluation](trans_vfl/designs.py) implement the
@@ -95,8 +102,9 @@ all fitting, screening and local tuning have finished.
    matrix W. The selection bias and both head layers stay at their Stage 1 values.
    For all fitting subjects, Eq. (7) sums squared errors over screened coordinates
    and divides by twice the number of subjects. The group penalty sums row norms.
-   The two selection rules below share these fits. Stage 3 uses local features,
-   the Stage 1 state and the screen. It needs no labels or server update.
+   The selection rules below share these fits. Stage 3 uses local features,
+   supervised Stage 1 state and the screen. No outcomes or new gradients
+   are sent to the sites for tuning.
 
 Both proximal optimizers restart at the Stage 1 parameters for each penalty
 in `[1e-5, 1e-4, 1e-3, 1e-2, 1e-1]`. Stage 2 breaks validation loss ties
@@ -105,7 +113,7 @@ Each step starts at one and halves up to 30 times to obtain a nonincreasing
 objective. The relative update tolerance is 1e-7. A failed line search is
 counted and leaves the last accepted parameters in place.
 
-### Proposed Stage 3 validation rule
+### EHR selection and the previous genomic comparison
 
 The Stage 1 local model is the teacher. A student is a fitted local model
 with excluded rows of W zeroed. All comparisons use only the coordinates
@@ -137,33 +145,62 @@ retained by the fixed Stage 2 server.
    candidate uses fewer rows than the teacher, keep the teacher with zero
    reconstruction error. An empty screen returns no rows.
 
+This remains the EHR rule with a budget of 0.05. The prior genomic
+rule uses 0.30 and appears in the new simulations as `f3_previous`.
+
+### Genomic selection
+
+At each site, let $X_j$ denote the centered vector for pathway $j$ on the
+$n$ fitting subjects. Let $G$ be the site's first full-risk-set gradient of
+the Cox loss with respect to the embedding, centered by column. During the
+existing first backward pass, [the site](trans_vfl/pretrain.py) computes
+
+$$
+A_j=\sqrt{n-1}\,\frac{\|X_j^\top G\|_2}{\|X_j\|_2\,\|G\|_F}.
+$$
+
+A zero denominator gives zero. With scalar linear fusion, each nonzero
+site gradient is an outer product. The weight norm cancels, leaving the
+absolute correlation with the derivative of the initial Cox loss with
+respect to subject scores, scaled by $\sqrt{n-1}$. The site retains one
+number per pathway. This summary is outcome-informed. It uses existing
+training traffic and provides no additional privacy guarantee.
+
+For each of the five fitted matrices, zero rows with $A_j < 1.65$ or fitted
+norm at most 1e-6. On local validation subjects, choose the masked matrix
+with the lowest SSE against the **original** teacher on screened components.
+Break exact ties by fewer nonzero rows and then larger penalty. An empty
+component screen returns zero rows. There is no dense fallback. The relative
+reconstruction error is diagnostic and can exceed 0.30. The score cutoff is
+a tuning parameter. It is neither a significance level nor a guarantee on FDR.
+
+### Shared reference and development
+
 The **additive comparison** (`f3_additive`) applies the same 1e-6 cutoff
 to the five fitted matrices without the extra prefix masks. Each site
 minimizes validation reconstruction loss plus the retained row fraction
 times 1% of the loss from predicting zero on the screened outputs.
 
-**Development and evaluation.** We chose the default budgets of 0.05 for
-binary EHR and 0.30 for Cox survival in exploratory runs with seed 0,
-comparing recovery against the known simulated supports and checking
-validation predictions. We fixed the budgets before evaluating fresh
-replicates with seed 202701. The per-site search never sees the true support
-or validation outcomes. Test labels play no role in tuning.
+We developed the budget rule using seed 0. The genomic cutoff uses
+development results from seeds 0 and 202701, including support recovery and
+validation predictions. Its separate evaluation uses seed 202702. Each
+individual fit excludes support truth and validation outcomes. See the
+[evaluation plan](evaluation.md) for the fixed settings and loss margins.
 
-The budgets cap relative squared embedding errors. They give no guarantee
-about test accuracy or concordance. The additional masks can remove rows
-above the norm cutoff, so the conclusions of Theorems 1 and 2 require
-new justification for the final masked estimator.
+Both local masks can remove rows above the norm cutoff, so the conclusions
+of Theorems 1 and 2 require new justification for the final masked estimator.
 
 ### Prediction after pruning
 
 The [fitted estimator](trans_vfl/core.py) exposes the three Section 3.5 scores.
-The simulation also evaluates the earlier rule for a paired comparison.
+The simulations reuse the following fits for paired comparisons.
 
 | Score | Fusion server | Site parameters |
 |---|---|---|
 | f1 | Dense Stage 1 | Original |
 | f2 | Screened Stage 2 | Original |
-| f3 | Same fixed Stage 2 | Proposed validation rule |
+| f3 | Same fixed Stage 2 | EHR budget rule or genomic score filter |
+| f3_previous (genomic only) | Same fixed Stage 2 | v0.3 budget rule |
 | f3_additive (paired simulation) | Same fixed Stage 2 | Earlier additive rule |
 
 ```python
@@ -186,17 +223,22 @@ Lipschitz loss assumption requires its own check.
 
 ## Interpret the results
 
-[The evaluation plan](evaluation.md) specifies practical loss limits for
-the two comparisons per study. To calculate the four paired lower bounds
-on the unit scale from completed runs, use
+Use complete checkpoints from the planned runs. The comparison script
+checks the study settings, ordered replicate indices and fit failure flags.
 
 ```sh
-python scripts/compare_rules.py runs/ehr_202701.json runs/genomic_202701.json
+python scripts/compare_rules.py runs/ehr_202701.json runs/genomic_202702.json
 ```
 
-Use `f3_minus_f2` to measure how local pruning changes test performance and
-`f3_minus_additive` to compare the proposed and earlier selection rules.
-Positive values favor the proposed rule on accuracy or concordance.
+For genomics the primary tests are a reduction in mean FDP relative to
+v0.3 and a concordance loss of less than 0.01 relative to each of v0.3,
+the unpruned screened model and the additive rule. The four one-sided bounds
+are adjusted together. Positive `fdr_reduction` means a lower estimated
+FDR. Positive `f3_minus_previous` means higher concordance. The per-draw
+`fdp_minus_previous` has the opposite sign to the reported reduction.
+The EHR prediction comparisons repeat the historical v0.3 analysis.
+Check reproducibility on the original EHR seed separately from the new
+genomic comparisons.
 
 Assess feature recovery alongside prediction. Count retained rows and check
 selection sensitivity (TPR), specificity (TNR) and false discovery rate
@@ -204,8 +246,11 @@ selection sensitivity (TPR), specificity (TNR) and false discovery rate
 uniform random selection of the same number of rows at each site from the
 observed true positives. The statistic `youden_j` equals TPR + TNR − 1.
 The simulation uses the true support to evaluate these measures after fitting.
-The `dense_fallback_rate` gives the fraction of all sites that kept their
-original teacher with a nonempty screen.
+The `dense_fallback_rate` gives the fraction of sites that kept their original
+teacher with a nonempty screen. It is zero by design under the Cox filter.
+The genomic checkpoint records zero-based selected pathway indices within
+each site for both rules. A positive error with zero teacher variation has
+an infinite ratio, recorded as JSON null.
 
 The [study runner](trans_vfl/simulations.py) reports unit-scale rates, sample
 standard deviations and Monte Carlo standard errors. Differences are paired
@@ -223,23 +268,24 @@ one fresh screening upload and a packed eight-bit mask per site, with row
 indices agreed in advance. It excludes transport overhead and test inference.
 There is no additional training traffic for Stage 3.
 
-To compare error budgets on validation data for one evaluation replicate,
+To compare EHR budgets or genomic cutoffs on one validation split,
 run the diagnostic separately. Add `--device cpu` or `--device cuda` to
 choose hardware explicitly.
 
 ```sh
 python scripts/check_pruning.py ehr --seed 202701 --index 0 --output runs/ehr_validation.json
-python scripts/check_pruning.py genomic --seed 202701 --index 0 --output runs/genomic_validation.json
+python scripts/check_pruning.py genomic --seed 202702 --index 0 --output runs/genomic_validation.json
 ```
 
 ## Direct calls to Stage 3
 
-For the revised rule, pass the local Stage 1 statistic as
-`row_activity=dense.row_activity` to `prune_sites` together with an explicit
-`error_budget` (default 0.05 in this low-level interface). The resulting
-object includes the original comparison in `.additive`. To run only the
-old criterion, use `rule="additive"`. The higher-level `fit_trans_vfl`
-handles these inputs and the outcome-specific default budget automatically.
+Use `fit_trans_vfl` for automatic selection of the outcome-specific rule.
+For direct calls to `prune_sites`, pass `row_activity=dense.row_activity`.
+The default `rule="constrained"` uses a 0.05 budget. For the genomic study
+also pass `rule="cox"`, `cox_activity=dense.cox_activity` and
+`error_budget=0.30`. The result includes the previous budget comparison
+in `.previous` for Cox and the shared additive comparison in `.additive`
+for both studies. Use `rule="additive"` to fit only the original criterion.
 
 ## Migration from 0.1
 
@@ -250,5 +296,5 @@ is an alias of `screen_embeddings` and requires the Stage 1 server coefficients
 and intercept. The old simulated row norms, known-coefficient prediction
 and target-table constants have been removed from both runners. Use
 `trans_vfl.simulations.run_study("ehr")` or `run_study("genomic")` in Python.
-The runners cover Trans-VFL and its additive variant. External comparators,
+The runners compare the Trans-VFL variants above. External comparators,
 image experiments and MIMIC-IV analyses are outside these two runners.

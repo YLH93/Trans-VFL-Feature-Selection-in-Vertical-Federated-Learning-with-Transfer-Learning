@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -12,7 +12,7 @@ import torch
 from trans_vfl import fit_trans_vfl, screen_embeddings, select_embedding_components
 from trans_vfl.cli import main
 from trans_vfl.designs import make_design, prediction_metric
-from trans_vfl.simulations import _replicate, _support_metrics, run_study, summarize
+from trans_vfl.simulations import _replace_checkpoint, _replicate, _support_metrics, run_study, summarize
 
 
 class SimulationTests(unittest.TestCase):
@@ -123,6 +123,18 @@ class SimulationTests(unittest.TestCase):
             self.assertAlmostEqual(m[prefix + "youden_j"], m[prefix + "tpr"] + m[prefix + "tnr"] - 1)
         for key in ("selected", "tpr", "tnr", "fdp", "excess_tp", "youden_j"):
             self.assertAlmostEqual(m[key + "_minus_additive"], m[key] - m["additive_" + key])
+
+    @patch("trans_vfl.simulations.sleep")
+    def test_atomic_checkpoint_waits_for_reader_and_reports_persistent_lock(self, pause):
+        temp, dest = Mock(), Path("results.json")
+        temp.replace.side_effect = [PermissionError(), None]
+        _replace_checkpoint(temp, dest)
+        temp.replace.assert_called_with(dest)
+        self.assertEqual(temp.replace.call_count, 2)
+        pause.assert_called_once()
+        temp.replace.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            _replace_checkpoint(temp, dest)
 
     def test_checkpoint_resume_and_survival(self):
         with tempfile.TemporaryDirectory() as directory:
