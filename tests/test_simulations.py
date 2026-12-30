@@ -55,6 +55,17 @@ class SimulationTests(unittest.TestCase):
         trainer.assert_called_once()
         self.assertEqual(trainer.call_args.kwargs["error_budget"], 0.3)
         metric = record["metrics"]
+        previous = independent_score(fit.pruned.previous.sites, fit.screen.weights, fit.screen.bias)
+        self.assertAlmostEqual(metric["f3_previous"], prediction_metric(previous, design.test.y, design.test.times))
+        self.assertAlmostEqual(metric["f3_minus_previous"], metric["f3"] - metric["f3_previous"])
+        self.assertAlmostEqual(metric["fdp_minus_previous"], metric["fdp"] - metric["previous_fdp"])
+        self.assertLessEqual(max(record["previous_relative_errors"]), .30)
+        for prefix in ("", "previous_"):
+            indices = record[prefix + "selected_indices"]
+            self.assertEqual(list(map(len, indices)), record[prefix + "rows_selected"])
+            self.assertEqual(sum(map(len, indices)), metric[prefix + "selected"])
+        scores = fit.dense.cox_activity.numpy()
+        self.assertFalse(np.any(fit.pruned.selected & (scores < 1.65)))
         expected = prediction_metric(old, design.test.y, design.test.times)
         self.assertAlmostEqual(metric["f3_additive"], expected)
         self.assertAlmostEqual(metric["f3_minus_additive"], metric["f3"] - expected)
@@ -116,11 +127,14 @@ class SimulationTests(unittest.TestCase):
     def test_checkpoint_resume_and_survival(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            opts = dict(replications=2, checkpoint=path, device="cpu")
+            opts = dict(replications=2, checkpoint=path, device="cpu", seed=22)
             result = run_study("genomic", **opts)
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(result, saved)
+            self.assertEqual(saved["config"]["protocol"], "trans-vfl-3")
             self.assertEqual(saved["config"]["error_budget"], 0.3)
+            self.assertEqual(saved["config"]["cox_cutoff"], 1.65)
+            self.assertEqual(saved["config"]["error_budget_applies_to"], "previous")
             self.assertEqual(saved["config"]["metric"], "ipcw_concordance_tau5")
             self.assertEqual(saved["config"]["protocol_bytes"]["f3"], 1_574_410)
             self.assertEqual(saved["summary"]["censored"]["n"], 2)
@@ -135,10 +149,12 @@ class SimulationTests(unittest.TestCase):
                         "f3_additive", "f3_minus_additive", "additive_fdp", "excess_tp"):
                 self.assertEqual(resumed["summary"][key], result["summary"][key])
             with self.assertRaisesRegex(ValueError, "configuration"):
-                run_study("genomic", seed=1, **opts)
+                run_study("genomic", **{**opts, "seed": 1})
             with self.assertRaisesRegex(ValueError, "configuration"):
                 run_study("genomic", error_budget=0.2, **opts)
-            saved["config"]["protocol"] = "trans-vfl-1"
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                run_study("genomic", cox_cutoff=1.25, **opts)
+            saved["config"]["protocol"] = "trans-vfl-2"
             path.write_text(json.dumps(saved), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "configuration"):
                 run_study("genomic", **opts)
@@ -148,13 +164,28 @@ class SimulationTests(unittest.TestCase):
                 patch("trans_vfl.simulations.run_study") as run, patch("builtins.print"):
             run.return_value = {"config": {"error_budget": 0.12}, "summary": {}, "replicates": []}
             main("genomic")
-        self.assertEqual(run.call_args.kwargs["seed"], 202701)
+        self.assertEqual(run.call_args.kwargs["seed"], 202702)
+        self.assertEqual(run.call_args.kwargs["replications"], 500)
+        self.assertEqual(run.call_args.kwargs["cox_cutoff"], 1.65)
         self.assertEqual(run.call_args.kwargs["error_budget"], 0.12)
 
     def test_invalid_error_budgets_fail_before_training(self):
         for budget in (-0.01, 1.01, np.nan, np.inf):
             with self.assertRaisesRegex(ValueError, "error_budget"):
                 run_study("genomic", replications=1, device="cpu", error_budget=budget)
+
+    def test_cutoff_validation_and_isolation_from_previous_rule(self):
+        for kind, cutoff in (("ehr", 1.5), ("genomic", -1.), ("genomic", np.inf), ("genomic", np.nan)):
+            with self.assertRaisesRegex(ValueError, "cox_cutoff"):
+                run_study(kind, cox_cutoff=cutoff, seed=0, replications=1)
+        opts = dict(seed=0, replications=1, device="cpu")
+        before = run_study("genomic", **opts)["replicates"][0]
+        strict = run_study("genomic", cox_cutoff=1e6, **opts)["replicates"][0]
+        self.assertGreater(before["metrics"]["selected"], 0)
+        self.assertEqual(strict["metrics"]["selected"], 0)
+        self.assertEqual(strict["metrics"]["empty_selection"], 1)
+        for k in ("f1", "f2", "f3_previous", "f3_additive", "previous_fdp", "previous_selected"):
+            self.assertEqual(before["metrics"][k], strict["metrics"][k])
 
     def test_mcse_skips_undefined_concordance(self):
         s = summarize([{"metrics": {"f3": x}} for x in (0.25, None, 0.75)])["f3"]

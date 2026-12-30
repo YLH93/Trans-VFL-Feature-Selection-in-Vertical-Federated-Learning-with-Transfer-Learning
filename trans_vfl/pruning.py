@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
 
 from .pretrain import embed
 from .screening import DEFAULT_GRID
+
+COX_CUTOFF = 1.65
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,7 @@ class PruningResult:
     failures: int
     relative_error: np.ndarray | None = None
     additive: PruningResult | None = None
+    previous: PruningResult | None = None
 
 
 def _penalty(w):
@@ -133,6 +136,47 @@ class PruningPath:
     teacher: torch.Tensor
     additive: PruningResult
 
+    @torch.no_grad()
+    def select_cox(self, validation, mask, cox_activity, cutoff=COX_CUTOFF) -> PruningResult:
+        """Mask weak Cox associations, then minimize screened validation SSE.
+
+        The reference is the original teacher, including weak inputs. Unlike
+        select(), the old relative-error budget does not admit rows back in.
+        """
+        if not np.isfinite(cutoff) or cutoff < 0:
+            raise ValueError("cutoff must be finite and nonnegative")
+        if cox_activity is None:
+            raise ValueError("cox_activity is required")
+        activity = torch.as_tensor(cox_activity, device=self.weights.device)
+        if (activity.shape != self.teacher.shape[:2] or not torch.isfinite(activity).all()
+                or (activity < 0).any()):
+            raise ValueError("cox_activity must be finite and nonnegative with shape (sites, features)")
+        keep = torch.tensor(mask, device=self.weights.device, dtype=torch.bool)[:, None, :]
+        if keep.shape != (len(activity), 1, self.fixed[-1].shape[2]):
+            raise ValueError("one mask entry per site and embedding coordinate is required")
+        empty = ~keep.any(dim=(1, 2))
+        eligible = (activity >= cutoff) & ~empty[:, None]
+        candidates = self.weights * eligible[:, None, :, None]
+        teacher = embed(validation, (self.teacher, *self.fixed))
+        losses = torch.stack([
+            _loss((embed(validation, (w, *self.fixed)) - teacher) * keep)
+            for w in candidates.unbind(dim=1)
+        ], dim=1)
+        if not torch.isfinite(losses).all():
+            raise FloatingPointError("non-finite Cox validation loss")
+        counts = (candidates != 0).any(dim=3).sum(dim=2)
+        best = losses.amin(dim=1, keepdim=True)
+        # The grid is descending. argmin breaks remaining ties by larger lambda.
+        index = counts.masked_fill(losses != best, activity.shape[1] + 1).argmin(dim=1)
+        w = candidates[torch.arange(len(activity), device=index.device), index]
+        # A constant teacher has zero variation. Positive loss gives +inf.
+        relative = torch.where(best[:, 0] == 0, 0., best[:, 0] / self.variation)
+        return PruningResult(
+            (w, *self.fixed), (w != 0).any(dim=2).cpu().numpy(),
+            self.grid[index].masked_fill(empty, 0).cpu().numpy(),
+            self.additive.failures, relative.cpu().numpy(), self.additive,
+        )
+
     def select(self, error_budget: float) -> PruningResult:
         """Minimize count, then validation loss, then prefer larger lambda."""
         if not np.isfinite(error_budget) or not 0 <= error_budget <= 1:
@@ -239,14 +283,23 @@ def fit_pruning_path(x, validation, sites, mask, row_activity, *, grid=DEFAULT_G
 
 def prune_sites(x, validation, sites, mask, *, row_activity=None, error_budget=0.05,
                 grid=DEFAULT_GRID, max_steps=100, tolerance=1e-6, sparsity_weight=0.01,
-                rule="constrained"):
-    """Choose a local support under a relative validation error budget."""
-    if rule not in ("additive", "constrained"):
+                rule="constrained", cox_activity=None, cox_cutoff=COX_CUTOFF):
+    """Select local rows and retain matched earlier fits for comparison.
+
+    For rule="cox", error_budget applies only to the v0.3 reference.
+    """
+    if rule not in ("additive", "constrained", "cox"):
         raise ValueError("unknown Stage 3 rule")
-    if rule == "constrained" and row_activity is None:
-        raise ValueError("constrained pruning requires Stage1Fit.row_activity")
+    if rule != "additive" and row_activity is None:
+        raise ValueError("the budget rule requires Stage1Fit.row_activity")
     path = fit_pruning_path(
-        x, validation, sites, mask, row_activity if rule == "constrained" else None,
+        x, validation, sites, mask, row_activity if rule != "additive" else None,
         grid=grid, max_steps=max_steps, tolerance=tolerance, sparsity_weight=sparsity_weight,
     )
-    return path if rule == "additive" else path.select(error_budget)
+    if rule == "additive":
+        return path
+    previous = path.select(error_budget)
+    if rule == "cox":
+        result = path.select_cox(validation, mask, cox_activity, cox_cutoff)
+        return replace(result, previous=previous)
+    return previous

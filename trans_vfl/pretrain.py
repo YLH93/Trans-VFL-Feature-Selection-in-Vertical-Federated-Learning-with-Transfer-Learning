@@ -21,6 +21,7 @@ class Stage1Fit:
     weights: np.ndarray
     bias: float
     row_activity: torch.Tensor
+    cox_activity: torch.Tensor | None = None
 
 
 def embed(x: torch.Tensor, sites: Sites) -> torch.Tensor:
@@ -29,6 +30,19 @@ def embed(x: torch.Tensor, sites: Sites) -> torch.Tensor:
     selection = torch.baddbmm(b, x, w).relu()
     hidden = torch.baddbmm(hidden_bias, selection, a).relu()
     return torch.baddbmm(output_bias, hidden, head)
+
+
+@torch.no_grad()
+def _cox_row_activity(x: torch.Tensor, gradient: torch.Tensor) -> torch.Tensor:
+    """Local row associations with the first full-risk-set embedding gradient."""
+    # Accumulate in double precision so a constant float32 column centers to zero.
+    z, g = x.double(), gradient.double()
+    z = z - z.mean(dim=1, keepdim=True)
+    g = g - g.mean(dim=1, keepdim=True)
+    numerator = torch.linalg.vector_norm(torch.bmm(z.transpose(1, 2), g), dim=2)
+    scale = torch.linalg.vector_norm(z, dim=1) * torch.linalg.vector_norm(g, dim=(1, 2))[:, None]
+    activity = (x.shape[1] - 1) ** 0.5 * numerator / scale.masked_fill(scale == 0, 1)
+    return activity.masked_fill(scale == 0, 0).to(x.dtype)
 
 
 def _cox_loss(scores: torch.Tensor, events: torch.Tensor, times: torch.Tensor) -> torch.Tensor:
@@ -89,10 +103,20 @@ def pretrain(
     use_graph = cuda_graph and x.is_cuda and times is None and n >= 1024
     optimizer = torch.optim.Adam(params, lr=1e-3, capturable=use_graph, fused=x.is_cuda)
 
+    cox_activity = None
+
+    def record_activity(gradient: torch.Tensor) -> None:
+        nonlocal cox_activity
+        cox_activity = _cox_row_activity(x, gradient)
+
     def step(batch: torch.Tensor | None) -> None:
         optimizer.zero_grad(set_to_none=True)
         inputs = x if batch is None else x.index_select(1, batch)
-        scores = torch.bmm(embed(inputs, sites), server).sum(dim=0).squeeze(-1)
+        embeddings = embed(inputs, sites)
+        if event_times is not None and cox_activity is None:
+            # Observe the existing backward pass once, without changing its gradient.
+            embeddings.register_hook(record_activity)
+        scores = torch.bmm(embeddings, server).sum(dim=0).squeeze(-1)
         if event_times is None:
             loss = binary_cross_entropy_with_logits(scores + intercept, labels[batch])
         else:
@@ -139,4 +163,5 @@ def pretrain(
         bias=intercept.detach().item(),
         # Retain each site's uncorrected Adam second moments locally for pruning.
         row_activity=optimizer.state[sites[0]]["exp_avg_sq"].sum(dim=2).sqrt().detach(),
+        cox_activity=cox_activity,
     )

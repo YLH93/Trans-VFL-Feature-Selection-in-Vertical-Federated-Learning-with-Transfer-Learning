@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trans-vfl-feature-selection"
-version = "0.3.0"
+version = "0.4.0"
 description = "Communication-efficient learned feature selection for vertical federated learning."
 readme = "readme.md"
 requires-python = ">=3.10"

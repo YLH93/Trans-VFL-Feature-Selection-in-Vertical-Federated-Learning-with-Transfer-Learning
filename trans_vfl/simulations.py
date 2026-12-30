@@ -1,6 +1,6 @@
 """Paired Trans-VFL replications for Sections 4.1 and 4.2.
 
-The two Stage 3 selection rules share the data draw, Stage 1 fit, frozen
+The Stage 3 selection rules share the data draw, Stage 1 fit, frozen
 Stage 2 server and local penalty fits. Truth enters only after fitting.
 """
 
@@ -16,8 +16,12 @@ import torch
 from .designs import make_design, prediction_metric, recovery_metrics
 from .core import fit_trans_vfl
 from .pretrain import embed
-from .pruning import RANKING_ROWS, default_budget
+from .pruning import COX_CUTOFF, RANKING_ROWS, default_budget
 from .screening import DEFAULT_GRID
+
+
+STUDY_SEEDS = {"ehr": 202701, "genomic": 202702}
+STUDY_SIZES = {"ehr": 100, "genomic": 500}
 
 
 def _support_metrics(selected, truth):
@@ -37,14 +41,15 @@ def _support_metrics(selected, truth):
     return metrics
 
 
-def _replicate(kind, n_patients, seed, index, device, error_budget):
+def _replicate(kind, n_patients, seed, index, device, error_budget, cox_cutoff=None):
     seeds = np.random.SeedSequence([seed, index]).generate_state(3).tolist()
     design = make_design(kind, n_patients, seeds[0])
     train = design.train
     x = torch.as_tensor(train.x, device=device)
     validation = torch.as_tensor(design.validation.x, device=device)
     fit = fit_trans_vfl(x, train.y, validation, times=train.times,
-                        stage1_seed=seeds[1], stage2_seed=seeds[2], error_budget=error_budget)
+                        stage1_seed=seeds[1], stage2_seed=seeds[2], error_budget=error_budget,
+                        cox_cutoff=cox_cutoff)
     screen, pruned = fit.screen, fit.pruned
     additive = pruned.additive
     test = design.test
@@ -75,15 +80,38 @@ def _replicate(kind, n_patients, seed, index, device, error_budget):
         f1_seconds=fit.cumulative_seconds[0], f2_seconds=fit.cumulative_seconds[1],
         f3_seconds=fit.cumulative_seconds[2],
     )
+    paired = {}
     if test.times is not None:
-        metrics["censored"] = float(1 - test.y.mean())
+        previous = pruned.previous
+        previous_scores = screen.predict(embed(test_x, previous.sites).cpu().numpy())
+        if not np.isfinite(previous_scores).all():
+            raise FloatingPointError(f"non-finite reference prediction in replicate {index}")
+        reference = _support_metrics(previous.selected, design.truth)
+        metrics.update({f"previous_{key}": value for key, value in reference.items()})
+        for key in ("tpr", "tnr", "fdp", "selected", "tp", "fp", "excess_tp", "youden_j"):
+            metrics[f"{key}_minus_previous"] = metrics[key] - reference[key]
+        prior = prediction_metric(previous_scores, test.y, test.times)
+        metrics.update(
+            censored=float(1 - test.y.mean()), f3_previous=prior, f3_minus_previous=f3 - prior,
+            empty_selection=int(not pruned.selected.any()),
+            previous_empty_selection=int(not previous.selected.any()),
+            previous_dense_fallback_rate=float(np.mean((previous.penalties == 0) & nonempty)),
+        )
+        paired = {
+            "previous_local_penalties": previous.penalties.tolist(),
+            "previous_rows_selected": previous.selected.sum(axis=1).tolist(),
+            "previous_relative_errors": previous.relative_error.tolist(),
+            "selected_indices": [np.flatnonzero(row).tolist() for row in pruned.selected],
+            "previous_selected_indices": [np.flatnonzero(row).tolist() for row in previous.selected],
+        }
     return {
+        **paired,
         "index": index, "seeds": dict(zip(("data", "stage1", "stage2"), seeds)),
         "server_penalty": screen.penalty,
         "components_per_site": screen.mask.sum(axis=1).tolist(),
         "local_penalties": pruned.penalties.tolist(),
         "rows_selected": pruned.selected.sum(axis=1).tolist(),
-        "relative_errors": pruned.relative_error.tolist(),
+        "relative_errors": [float(e) if np.isfinite(e) else None for e in pruned.relative_error],
         "additive_local_penalties": additive.penalties.tolist(),
         "additive_rows_selected": additive.selected.sum(axis=1).tolist(),
         "metrics": {k: v if np.isfinite(v) else None for k, v in metrics.items()},
@@ -104,11 +132,23 @@ def summarize(records):
     return summary
 
 
-def run_study(kind, *, replications=100, n_patients=None, seed=202701, device="auto",
-              checkpoint=None, progress=False, error_budget=None):
-    """Run or resume a seeded study. Defaults are the manuscript designs."""
-    if kind not in ("ehr", "genomic") or replications < 1 or seed < 0:
-        raise ValueError("expected ehr or genomic, positive replications and a nonnegative seed")
+def run_study(kind, *, replications=None, n_patients=None, seed=None, device="auto",
+              checkpoint=None, progress=False, error_budget=None, cox_cutoff=None):
+    """Run or resume a seeded study with the design in evaluation.md."""
+    if kind not in STUDY_SEEDS:
+        raise ValueError("expected ehr or genomic")
+    if seed is None:
+        seed = STUDY_SEEDS[kind]
+    if replications is None:
+        replications = STUDY_SIZES[kind]
+    if replications < 1 or seed < 0:
+        raise ValueError("expected positive replications and a nonnegative seed")
+    if kind == "genomic":
+        cox_cutoff = COX_CUTOFF if cox_cutoff is None else float(cox_cutoff)
+        if not np.isfinite(cox_cutoff) or cox_cutoff < 0:
+            raise ValueError("cox_cutoff must be finite and nonnegative")
+    elif cox_cutoff is not None:
+        raise ValueError("cox_cutoff applies only to the genomic study")
     if error_budget is None:
         error_budget = default_budget(kind == "genomic")
     error_budget = float(error_budget)
@@ -135,6 +175,9 @@ def run_study(kind, *, replications=100, n_patients=None, seed=202701, device="a
         "python": platform.python_version(),
         "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
     }
+    if kind == "genomic":
+        config.update(protocol="trans-vfl-3", cox_cutoff=cox_cutoff,
+                      criterion="first_cox_gradient", error_budget_applies_to="previous")
     path = Path(checkpoint) if checkpoint is not None else None
     records = []
     if path is not None and path.exists():
@@ -145,7 +188,7 @@ def run_study(kind, *, replications=100, n_patients=None, seed=202701, device="a
         if len(records) > replications or [r["index"] for r in records] != list(range(len(records))):
             raise ValueError("invalid replicate indices")
     for index in range(len(records), replications):
-        record = _replicate(kind, n_patients, seed, index, device, error_budget)
+        record = _replicate(kind, n_patients, seed, index, device, error_budget, cox_cutoff)
         records.append(record)
         if path is not None:
             path.parent.mkdir(exist_ok=True, parents=True)
